@@ -2892,9 +2892,69 @@ LONG WINAPI topLevelExceptionFilter(struct _EXCEPTION_POINTERS* exceptionInfo) {
   bool should_report_error = (exception_code != EXCEPTION_BREAKPOINT);
 
 #if defined(_M_ARM64)
+  // On aarch64 this filter is installed as a first-priority Vectored Exception
+  // Handler, so it observes every *first-chance* exception before any
+  // frame-based __except handler further up the stack. Some system/third-party
+  // DLLs deliberately raise-and-catch FAILED-HRESULT exceptions internally
+  // (e.g. combase raising CO_E_NOTINITIALIZED, 0x800401f0, while tearing down a
+  // COM apartment in CoUninitialize). Reporting those as fatal here pre-empts
+  // the DLL's own handler and crashes an otherwise healthy process -- and only
+  // on aarch64, since x64 uses frame-based handlers that honour the SEH search
+  // order.
+  //
+  // Software exceptions raised via RaiseException() always land with the PC
+  // inside KERNELBASE.RaiseException, never in the JVM code cache.  For such
+  // exceptions we unwind one frame (using RtlVirtualUnwind) from the exception
+  // site to its immediate caller, then check whether that caller function has a
+  // frame-based exception handler in its pdata (UNW_FLAG_EHANDLER).  If it
+  // does (e.g. RPCRT4 code wrapping a raise-and-catch with RpcExcept), the SEH
+  // walk will find that handler and the system DLL will manage its own
+  // exception -- we can safely defer.  If it does not (e.g. JNI code that
+  // calls RaiseException to intentionally crash the JVM), deferring to the SEH
+  // walk is wrong: the walk will fail when it reaches JVM-generated frames that
+  // have no unwind tables, and topLevelUnhandledExceptionFilter will never be
+  // called.  In that case we must report the exception from the VEH.
+  bool vm_owned_pc = (CodeCache::low_bound() <= pc && pc < CodeCache::high_bound())
+                     || CodeCache::find_blob(pc) != nullptr;
+
+  // Check whether the immediate caller of the RaiseException site carries a
+  // frame-based exception handler; only meaningful when pc is not in the
+  // code cache (all RaiseException calls land in KERNELBASE, so vm_owned_pc
+  // is always false for them).
+  bool caller_has_exc_handler = false;
+  if (!vm_owned_pc && FAILED(exception_code) &&
+      exception_code != EXCEPTION_UNCAUGHT_CXX_EXCEPTION) {
+    CONTEXT unwind_ctx = *exceptionInfo->ContextRecord;
+    ULONG_PTR image_base = 0;
+    PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(unwind_ctx.Pc, &image_base, nullptr);
+    if (rf != nullptr) {
+      PVOID handler_data = nullptr;
+      ULONG64 establisher_frame = 0;
+      // Unwind from inside RaiseException to the caller's return address.
+      RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, unwind_ctx.Pc, rf,
+                       &unwind_ctx, &handler_data, &establisher_frame, nullptr);
+      // unwind_ctx.Pc is now a PC within the function that called RaiseException.
+      ULONG_PTR caller_image_base = 0;
+      PRUNTIME_FUNCTION caller_rf = RtlLookupFunctionEntry(unwind_ctx.Pc,
+                                                            &caller_image_base,
+                                                            nullptr);
+      if (caller_rf != nullptr) {
+        CONTEXT caller_ctx = unwind_ctx;
+        PVOID caller_handler_data = nullptr;
+        ULONG64 caller_establisher_frame = 0;
+        PEXCEPTION_ROUTINE exc_routine =
+          RtlVirtualUnwind(UNW_FLAG_EHANDLER, caller_image_base, caller_ctx.Pc,
+                           caller_rf, &caller_ctx, &caller_handler_data,
+                           &caller_establisher_frame, nullptr);
+        caller_has_exc_handler = (exc_routine != nullptr);
+      }
+    }
+  }
+
   should_report_error = should_report_error &&
                         FAILED(exception_code) &&
-                        (exception_code != EXCEPTION_UNCAUGHT_CXX_EXCEPTION);
+                        (exception_code != EXCEPTION_UNCAUGHT_CXX_EXCEPTION) &&
+                        (vm_owned_pc || !caller_has_exc_handler);
 #endif
 
   if (should_report_error) {
