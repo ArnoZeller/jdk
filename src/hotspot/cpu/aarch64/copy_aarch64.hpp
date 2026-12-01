@@ -29,6 +29,20 @@
 #include OS_CPU_HEADER(copy)
 
 static void pd_fill_to_words(HeapWord* tohw, size_t count, juint value) {
+#if defined(_WINDOWS) && defined(AARCH64) && defined(_MSC_VER) && (_MSC_VER < 1950)
+  // MSVC ARM64 < 19.50 (all VS2022 releases) miscompiles word-fill loops: it
+  // folds them into a memset() call but synthesises the byte count with a
+  // 32-bit shift (lsl w,w,#3) instead of 64-bit (lsl x,x,#3), silently
+  // truncating fills >= 4 GiB and leaving humongous object tails uninitialised.
+  // Fixed in MSVC 19.51 (VS2026).  For the dominant zero-fill case call
+  // memset() directly so the compiler cannot apply the broken transformation
+  // to our code.  Non-zero fills (debug-only badHeapWord) are small enough
+  // that the loop is safe in practice.
+  if (value == 0) {
+    (void)memset(tohw, 0, count * HeapWordSize);
+    return;
+  }
+#endif
   julong* to = (julong*) tohw;
   julong  v  = ((julong) value << 32) | value;
   while (count-- > 0) {
